@@ -72,6 +72,7 @@ struct Inner {
     scope: Option<ScopeRule>,
     required_claims: Vec<(String, ClaimRule)>,
     config_url: url::Url,
+    token_endpoint: Option<url::Url>,
     subject_claim: Vec<String>,
 }
 
@@ -102,7 +103,8 @@ impl JWKSWebAuthenticator {
     /// - If the fetched configuration does not contain the required fields.
     pub async fn new(issuer_url: &str, ttl: Option<Duration>) -> Result<Self> {
         require_crypto_provider(CryptoProvider::try_get_default())?;
-        let (keys, issuer, config_url) = JWKSWebAuthenticator::discover(issuer_url, ttl).await?;
+        let (keys, issuer, config_url, token_endpoint) =
+            JWKSWebAuthenticator::discover(issuer_url, ttl).await?;
         Ok(Self {
             inner: std::sync::Arc::new(Inner {
                 idp_id: None,
@@ -112,6 +114,7 @@ impl JWKSWebAuthenticator {
                 scope: None,
                 required_claims: Vec::new(),
                 config_url,
+                token_endpoint,
                 subject_claim: vec![SUBJECT_CLAIM.to_string()],
             }),
         })
@@ -143,6 +146,14 @@ impl JWKSWebAuthenticator {
     #[must_use]
     pub fn audiences(&self) -> &[String] {
         &self.inner.audiences
+    }
+
+    /// The token endpoint named in the provider's `.well-known` document, for a caller that also
+    /// gets tokens from the provider, e.g. with a token exchange. `None` if the document names
+    /// none or not a valid URL.
+    #[must_use]
+    pub fn token_endpoint(&self) -> Option<&url::Url> {
+        self.inner.token_endpoint.as_ref()
     }
 
     /// Set the accepted audiences.
@@ -233,11 +244,12 @@ impl JWKSWebAuthenticator {
         self
     }
 
-    /// Reads the provider's `.well-known` configuration: the issuer, and where its keys are.
+    /// Reads the provider's `.well-known` configuration: the issuer, where its keys are, and its
+    /// token endpoint.
     async fn discover(
         issuer_url: &str,
         ttl: Option<Duration>,
-    ) -> Result<(Arc<KeyCache>, String, url::Url)> {
+    ) -> Result<(Arc<KeyCache>, String, url::Url, Option<url::Url>)> {
         let mut url = url::Url::parse(issuer_url)
             .inspect_err(|e| tracing::debug!("Failed to parse issuer url: {e}"))?;
         if !url.path().ends_with('/') {
@@ -278,10 +290,16 @@ impl JWKSWebAuthenticator {
                     source: e,
                 }
             })?;
+        // Checking tokens does not need it, so a malformed one does not fail discovery.
+        let token_endpoint = config.token_endpoint.and_then(|endpoint| {
+            url::Url::parse(&endpoint)
+                .inspect_err(|e| tracing::debug!("Ignoring the token endpoint '{endpoint}': {e}"))
+                .ok()
+        });
         let fetch = key_cache::http_fetch(http, config.jwks_uri.clone());
         let keys = Arc::new(KeyCache::new(fetch, config.jwks_uri, ttl));
         keys.prefetch().await;
-        Ok((keys, config.issuer, url))
+        Ok((keys, config.issuer, url, token_endpoint))
     }
 }
 
@@ -467,6 +485,8 @@ fn get_subject(
 struct WellKnownConfig {
     pub jwks_uri: url::Url,
     pub issuer: String,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
 }
 
 impl std::fmt::Debug for JWKSWebAuthenticator {
@@ -488,6 +508,7 @@ impl std::fmt::Debug for JWKSWebAuthenticator {
                     .collect::<Vec<_>>(),
             )
             .field("config_url", &self.inner.config_url)
+            .field("token_endpoint", &self.inner.token_endpoint)
             .field("subject_claim", &self.inner.subject_claim)
             .field("keys", &self.inner.keys)
             .finish()
@@ -1178,10 +1199,20 @@ mod test {
     // ---- through `Authenticator::authenticate` (introspection + JWKS fetch) ----
 
     async fn spawn_idp(jwks: serde_json::Value) -> (String, tokio::task::JoinHandle<()>) {
+        spawn_idp_with_config(serde_json::json!({}), jwks).await
+    }
+
+    /// An IdP whose `.well-known` document has `config` next to `issuer` and `jwks_uri`.
+    async fn spawn_idp_with_config(
+        config: serde_json::Value,
+        jwks: serde_json::Value,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         use axum::{Json, Router, routing::get};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://{}/", listener.local_addr().unwrap());
-        let config = serde_json::json!({ "issuer": issuer, "jwks_uri": format!("{issuer}jwks") });
+        let mut config = config;
+        config["issuer"] = issuer.clone().into();
+        config["jwks_uri"] = format!("{issuer}jwks").into();
         let app = Router::new()
             .route(
                 "/.well-known/openid-configuration",
@@ -1265,6 +1296,29 @@ mod test {
         );
         assert_eq!(authenticator.audiences(), [AUD.to_string()]);
         server.abort();
+    }
+
+    /// The token endpoint of the `.well-known` document is readable. Without one, or with one
+    /// that is not a URL, it is `None` and the authenticator still works.
+    #[tokio::test]
+    async fn test_the_token_endpoint_is_readable() {
+        let (_, jwk) = ed25519_fixture();
+        for (config, expected) in [
+            (
+                serde_json::json!({ "token_endpoint": "https://idp.example.com/oauth/v2/token" }),
+                Some("https://idp.example.com/oauth/v2/token"),
+            ),
+            (serde_json::json!({}), None),
+            (serde_json::json!({ "token_endpoint": "not a URL" }), None),
+        ] {
+            let (issuer, server) = spawn_idp_with_config(config, jwks_for(&jwk)).await;
+            let authenticator = JWKSWebAuthenticator::new(&issuer, None).await.unwrap();
+            assert_eq!(
+                authenticator.token_endpoint().map(url::Url::as_str),
+                expected
+            );
+            server.abort();
+        }
     }
 
     /// A token naming a key the IdP does not publish fails to authenticate; the IdP is fine.
